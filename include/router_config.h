@@ -1,8 +1,3 @@
-/* Core router configuration constants, byte counters, LED state,
- * TTL/MSS/PMTU tuning, uptime, and netif hooks.
- *
- * SPDX-License-Identifier: MIT
- */
 #pragma once
 
 #include <stddef.h>

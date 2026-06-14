@@ -16,12 +16,14 @@
 #include "lwip/ip_addr.h"
 #include "lwip/pbuf.h"
 #include "lwip/prot/ip4.h"
+#include "lwip/udp.h"
 #include "lwip/inet_chksum.h"
 #include "acl.h"
 #include "pcap_capture.h"
 #include "router_config.h"
 #include "wifi_config.h"
 #include "vpn_config.h"
+#include "captive_portal.h"
 
 #if CONFIG_ETH_UPLINK
 #include "esp_eth.h"
@@ -398,8 +400,60 @@ static void send_icmp_frag_needed(struct pbuf *p, struct netif *netif, uint16_t 
     pbuf_free(resp);
 }
 
+static bool ap_client_packet_allowed(const uint8_t *src_mac, struct pbuf *p)
+{
+    if (captive_is_whitelisted(src_mac)) {
+        return true;
+    }
+
+    if (p == NULL || p->len < 14) {
+        return false;
+    }
+
+    uint8_t *eth = (uint8_t *)p->payload;
+    if (eth[12] != 0x08 || eth[13] != 0x00) {
+        // Allow non-IPv4 traffic for ARP, DHCP discovery and management frames.
+        return true;
+    }
+
+    if (p->len < 14 + 20) {
+        return false;
+    }
+
+    struct ip_hdr *iphdr = (struct ip_hdr *)(eth + 14);
+    if (IPH_V(iphdr) != 4) {
+        return false;
+    }
+
+    uint32_t dest = iphdr->dest.addr;
+    if (dest == my_ap_ip) {
+        return true;
+    }
+
+    if (IPH_PROTO(iphdr) == IP_PROTO_UDP && p->len >= 14 + 20 + sizeof(struct udp_hdr)) {
+        struct udp_hdr *udphdr = (struct udp_hdr *)((uint8_t *)iphdr + IPH_HL(iphdr) * 4);
+        uint16_t src_port = lwip_ntohs(udphdr->src);
+        uint16_t dst_port = lwip_ntohs(udphdr->dest);
+
+        if (src_port == 68 && dst_port == 67 &&
+            (dest == 0 || dest == 0xFFFFFFFFu || dest == my_ap_ip)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // AP netif hook functions (for PCAP capture and ACL)
 static err_t ap_netif_input_hook(struct pbuf *p, struct netif *netif) {
+    if (p != NULL && p->len >= 14) {
+        uint8_t *eth = (uint8_t *)p->payload;
+        if (!ap_client_packet_allowed(eth + 6, p)) {
+            pbuf_free(p);
+            return ERR_OK;
+        }
+    }
+
     bool is_acl_monitored = false;
 
     // Check to_ap ACL (packets from Clients to ESP32)

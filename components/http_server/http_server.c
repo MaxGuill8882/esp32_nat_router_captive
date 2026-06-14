@@ -25,6 +25,8 @@
 #include "esp_netif.h"
 //#include "esp_eth.h"
 //#include "protocol_examples_common.h"
+#include "dhcp_reservations.h"
+#include "captive_portal.h"
 
 #include <esp_http_server.h>
 
@@ -225,7 +227,7 @@ static char *nvs_export_to_json_robust(void)
     if (!arr) { nvs_close(nvs); return NULL; }
 
     nvs_iterator_t it = NULL;
-    err = nvs_entry_find_in_handle(nvs, NVS_TYPE_ANY, &it);
+    err = nvs_entry_find(NVS_DEFAULT_PART_NAME, PARAM_NAMESPACE, NVS_TYPE_ANY, &it);
     while (err == ESP_OK) {
         nvs_entry_info_t info;
         nvs_entry_info(it, &info);
@@ -507,9 +509,220 @@ static const httpd_uri_t favicon_uri = {
     .user_ctx  = NULL
 };
 
+static bool get_client_mac_from_request(httpd_req_t *req, uint8_t mac[6])
+{
+    int sock = httpd_req_to_sockfd(req);
+    if (sock < 0) {
+        return false;
+    }
+
+    struct sockaddr_in peer_addr;
+    socklen_t len = sizeof(peer_addr);
+    if (getpeername(sock, (struct sockaddr *)&peer_addr, &len) != 0 || peer_addr.sin_family != AF_INET) {
+        return false;
+    }
+
+    connected_client_t clients[AP_MAX_CONNECTIONS];
+    int client_count = get_connected_clients(clients, AP_MAX_CONNECTIONS);
+    for (int i = 0; i < client_count; ++i) {
+        if (clients[i].has_ip && clients[i].ip == peer_addr.sin_addr.s_addr) {
+            memcpy(mac, clients[i].mac, 6);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_captive_client(httpd_req_t *req)
+{
+    uint8_t mac[6];
+    if (!get_client_mac_from_request(req, mac)) {
+        return false;
+    }
+    return !captive_is_whitelisted(mac);
+}
+
+static esp_err_t send_captive_portal_page(httpd_req_t *req)
+{
+    const char *page = "<!DOCTYPE html>"
+        "<html lang='en'>"
+        "<head>"
+        "    <meta charset='UTF-8'>"
+        "    <meta name='viewport' content='width=device-width, initial-scale=1.0'>"
+        "    <title>Welcome to John Abbott Visitor Network</title>"
+        "    <style>"
+        "        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }"
+        "        body { background-image: linear-gradient(rgba(40, 44, 52, 0.25), rgba(40, 44, 52, 0.25)), url('https://johnabbott.qc.ca/wp-content/uploads/2020/06/Jac.jpg'); background-size: cover; background-position: center; background-attachment: fixed; height: 100vh; display: flex; justify-content: center; align-items: center; }"
+        "        .login-container { background-color: rgba(255, 255, 255, 0.96); width: 100%; max-width: 520px; padding: 40px; border-radius: 28px; box-shadow: 0 15px 35px rgba(0,0,0,0.2); text-align: center; transition: all 0.3s ease; }"
+        "        .logo { max-width: 240px; margin-bottom: 20px; }"
+        "        h2 { color: #0d5c9e; font-size: 26px; font-weight: 400; margin-bottom: 25px; letter-spacing: 0.5px; }"
+        "        .hideable-content { transition: opacity 0.3s ease, max-height 0.3s ease, margin 0.3s ease; opacity: 1; max-height: 500px; overflow: hidden; }"
+        "        .loading-active .hideable-content { opacity: 0; max-height: 0; margin: 0; pointer-events: none; }"
+        "        .tabs { display: flex; border-bottom: 3px solid #000000; margin-bottom: 25px; }"
+        "        .tab { flex: 1; padding: 12px; font-size: 14px; font-weight: 600; cursor: pointer; text-align: center; user-select: none; transition: background-color 0.2s; }"
+        "        .tab.active { background-color: #a0abb6; color: #000; }"
+        "        .tab.inactive { background-color: transparent; color: #444; }"
+        "        .tab.inactive:hover { background-color: rgba(0, 0, 0, 0.05); }"
+        "        .form-group { text-align: left; margin-bottom: 15px; }"
+        "        label { display: block; color: #1a65a4; font-size: 12px; margin-bottom: 5px; font-weight: 500; }"
+        "        input[type='text'], input[type='email'], input[type='password'] { width: 100%; padding: 11px; border: 1px solid #cccccc; border-radius: 6px; font-size: 14px; outline: none; background-color: #ffffff; }"
+        "        input:focus { border-color: #1a65a4; box-shadow: 0 0 4px rgba(26, 101, 164, 0.2); }"
+        "        .options-group { text-align: left; margin-top: 15px; font-size: 12px; color: #1a65a4; }"
+        "        .checkbox-container { display: flex; align-items: center; margin-bottom: 10px; cursor: pointer; }"
+        "        .checkbox-container input { margin-right: 8px; cursor: pointer; }"
+        "        .checkbox-container a { color: #1a65a4; text-decoration: none; }"
+        "        .checkbox-container a:hover { text-decoration: underline; }"
+        "        .forgot-password { text-align: right; margin-top: 5px; margin-bottom: 25px; }"
+        "        .forgot-password a { color: #1a65a4; text-decoration: none; font-size: 12px; }"
+        "        .forgot-password a:hover { text-decoration: underline; }"
+        "        .btn-submit { width: 100%; background-color: #0056a4; color: white; border: none; padding: 13px; border-radius: 24px; font-size: 16px; font-weight: 500; cursor: pointer; transition: all 0.3s ease; display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 10px; }"
+        "        .btn-submit:hover { background-color: #004482; }"
+        "        .btn-submit:disabled { background-color: #004482; cursor: not-allowed; }"
+        "        .spinner { width: 18px; height: 18px; border: 2px solid rgba(255, 255, 255, 0.3); border-radius: 50%; border-top-color: white; animation: spin 0.8s linear infinite; display: none; }"
+        "        @keyframes spin { to { transform: rotate(360deg); } }"
+        "    </style>"
+        "</head>"
+        "<body>"
+        "    <div class='login-container' id='container'>"
+        "        <img class='logo' src='https://johnabbott.qc.ca/wp-content/uploads/2020/07/logo-1.png' alt='John Abbott College Logo'/>"
+        "        <h2>John Abbott Visitor</h2>"
+        "        <form id='login-form' action='/auth' method='POST' onsubmit='handleSubmit(event)'>"
+        "            <div class='hideable-content' id='form-content'>"
+        "                <div class='tabs'>"
+        "                    <div class='tab inactive' id='tab-student' onclick='switchTab(\'student\')'>Student Login</div>"
+        "                    <div class='tab active' id='tab-visitor' onclick='switchTab(\'visitor\')'>Visitor Login</div>"
+        "                </div>"
+        "                <div id='dynamic-fields'></div>"
+        "                <div class='options-group'>"
+        "                    <label class='checkbox-container'>"
+        "                        <input type='checkbox' id='terms' name='terms_accepted' value='yes' required>"
+        "                        <span>I accept the <a href='#'>Terms of Use</a></span>"
+        "                    </label>"
+        "                    <label class='checkbox-container'>"
+        "                        <input type='checkbox' id='remember' name='remember_me' value='yes'>"
+        "                        <span>Remember me</span>"
+        "                    </label>"
+        "                </div>"
+        "                <div class='forgot-password' id='forgot-password-wrapper'>"
+        "                    <a href='#'>Forgot password?</a>"
+        "                </div>"
+        "            </div>"
+        "            <button type='submit' class='btn-submit' id='submit-btn'>"
+        "                <div class='spinner' id='btn-spinner'></div>"
+        "                <span id='btn-text'>Login</span>"
+        "            </button>"
+        "        </form>"
+        "    </div>"
+        "    <script>"
+        "        let currentMode = 'visitor';"
+        "        function initForm() { switchTab('visitor'); }"
+        "        function switchTab(mode) {"
+        "            currentMode = mode;"
+        "            const tabStudent = document.getElementById('tab-student');"
+        "            const tabVisitor = document.getElementById('tab-visitor');"
+        "            const fieldsContainer = document.getElementById('dynamic-fields');"
+        "            const forgotPassword = document.getElementById('forgot-password-wrapper');"
+        "            if (mode === 'student') {"
+        "                tabStudent.className = 'tab active';"
+        "                tabVisitor.className = 'tab inactive';"
+        "                forgotPassword.style.display = 'block';"
+        "                fieldsContainer.innerHTML = `"
+        "                    <div class='form-group'>"
+        "                        <label for='username'>Username</label>"
+        "                        <input type='text' id='username' name='username' required>"
+        "                    </div>"
+        "                    <div class='form-group'>"
+        "                        <label for='password'>Password</label>"
+        "                        <input type='password' id='password' name='password' required>"
+        "                    </div>`;"
+        "            } else {"
+        "                tabVisitor.className = 'tab active';"
+        "                tabStudent.className = 'tab inactive';"
+        "                forgotPassword.style.display = 'none';"
+        "                fieldsContainer.innerHTML = `"
+        "                    <div class='form-group'>"
+        "                        <label for='visitor-name'>Full Name</label>"
+        "                        <input type='text' id='visitor-name' name='name' placeholder='e.g. Jane Doe' required>"
+        "                    </div>"
+        "                    <div class='form-group'>"
+        "                        <label for='visitor-email'>Email Address</label>"
+        "                        <input type='email' id='visitor-email' name='email' placeholder='e.g. jane.doe@example.com' required>"
+        "                    </div>`;"
+        "            }"
+        "        }"
+        "        function handleSubmit(event) {"
+        "            event.preventDefault();"
+        "            const form = event.target;"
+        "            const container = document.getElementById('container');"
+        "            const submitBtn = document.getElementById('submit-btn');"
+        "            const btnSpinner = document.getElementById('btn-spinner');"
+        "            const btnText = document.getElementById('btn-text');"
+        "            container.classList.add('loading-active');"
+        "            submitBtn.disabled = true;"
+        "            btnSpinner.style.display = 'block';"
+        "            btnText.innerText = 'Connecting to internet...';"
+        "            const data = new FormData(form);"
+        "            data.append('login_context_type', currentMode);"
+        "            fetch(form.action, { method: form.method, body: data, headers: { 'Accept': 'application/json' } })"
+        "            .then(response => {"
+        "                if (response.ok) {"
+        "                    btnText.innerText = 'Connected!';"
+        "                    btnSpinner.style.display = 'none';"
+        "                    setTimeout(() => { window.open(\"https://www.google.com\", '_blank'); }, 1500);"
+        "                } else {"
+        "                    throw new Error('Network destination rejected payload structure');"
+        "                }"
+        "            })"
+        "            .catch(error => {"
+        "                btnText.innerText = 'Connection Error';"
+        "                btnSpinner.style.display = 'none';"
+        "                setTimeout(() => { container.classList.remove('loading-active'); submitBtn.disabled = false; btnText.innerText = 'Login'; }, 2500);"
+        "            });"
+        "        }"
+        "        initForm();"
+        "    </script>"
+        "</body></html>";
+
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t auth_post_handler(httpd_req_t *req)
+{
+    uint8_t mac[6];
+    httpd_resp_set_type(req, "text/html");
+
+    if (!get_client_mac_from_request(req, mac)) {
+        httpd_resp_sendstr(req, "<html><body><h1>Authorization failed</h1><p>Could not determine client MAC address.</p></body></html>");
+        return ESP_OK;
+    }
+
+    if (captive_is_whitelisted(mac)) {
+        httpd_resp_sendstr(req, "<html><body><h1>Already authorized</h1><p>Your device already has internet access.</p><p><a href='http://192.168.4.1/'>Return to portal</a></p></body></html>");
+        return ESP_OK;
+    }
+
+    if (captive_whitelist_add(mac) != ESP_OK) {
+        httpd_resp_sendstr(req, "<html><body><h1>Authorization failed</h1><p>The captive whitelist is full.</p></body></html>");
+        return ESP_OK;
+    }
+
+    httpd_resp_sendstr(req,
+        "<html><body style='font-family:Arial,sans-serif;background:#121212;color:#fff;text-align:center;padding:4rem;'>"
+        "<h1>Access granted</h1>"
+        "<p>Your device is now allowed to use the internet.</p>"
+        "<p><a href='http://192.168.4.1/' style='color:#4caf50;'>Return to the portal</a></p>"
+        "</body></html>");
+    return ESP_OK;
+}
+
 /* Index page GET handler - System Status with navigation */
 static esp_err_t index_get_handler(httpd_req_t *req)
 {
+    if (is_captive_client(req)) {
+        return send_captive_portal_page(req);
+    }
+
     char* buf = NULL;
     size_t buf_len = 0;
     char param[128];
@@ -733,6 +946,16 @@ static esp_err_t index_get_handler(httpd_req_t *req)
             "<div style='margin-top: 1.5rem; padding: 1rem; background: #fff3cd; border: 2px solid #ffa726; border-radius: 8px;'>"
             "<strong style='color: #f57c00;'>⚠ No Password Protection</strong>"
             "<p style='margin-top: 0.5rem; color: #666; font-size: 0.9rem;'>Anyone on this network can access router settings. Set a password below.</p>"
+            "</div>", HTTPD_RESP_USE_STRLEN);
+    }
+
+    bool captive_client = is_captive_client(req);
+    if (captive_client) {
+        httpd_resp_send_chunk(req,
+            "<div style='margin-top: 1.5rem; padding: 1.5rem; background: #263238; border: 1px solid #4caf50; border-radius: 12px;'>"
+            "<h2 style='margin-top: 0; color: #4caf50;'>Welcome to the captive portal</h2>"
+            "<p style='color: #b0bec5;'>Your device must be authorized before internet access is granted.</p>"
+            "<a href='/auth' style='display:inline-block;margin-top:1rem;padding:0.85rem 1.4rem;background:#4caf50;color:#fff;border-radius:10px;text-decoration:none;font-weight:600;'>Authorize device</a>"
             "</div>", HTTPD_RESP_USE_STRLEN);
     }
 
@@ -2694,7 +2917,6 @@ httpd_handle_t start_webserver(uint16_t port)
     config.server_port = port;
     config.stack_size = 16384;  // Large stack needed for mappings page with 3x 2KB HTML buffers
     config.max_uri_handlers = 12;
-    config.max_uri_len = 1024;
 
     esp_timer_create(&restart_timer_args, &restart_timer);
 
@@ -2707,6 +2929,13 @@ httpd_handle_t start_webserver(uint16_t port)
         httpd_register_uri_handler(server, &configp);
         httpd_register_uri_handler(server, &mappingsp);
         httpd_register_uri_handler(server, &firewallp);
+        static const httpd_uri_t authp = {
+            .uri       = "/auth",
+            .method    = HTTP_POST,
+            .handler   = auth_post_handler,
+            .user_ctx  = NULL
+        };
+        httpd_register_uri_handler(server, &authp);
 #if !CONFIG_ETH_UPLINK
         httpd_register_uri_handler(server, &scanp);
 #endif

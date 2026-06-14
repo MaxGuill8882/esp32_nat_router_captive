@@ -19,11 +19,10 @@
 #include "esp_timer.h"
 #include "esp_console.h"
 #include "esp_vfs_dev.h"
+#include "esp_vfs_usb_serial_jtag.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
-#include "driver/uart_vfs.h"
 #include "driver/usb_serial_jtag.h"
-#include "driver/usb_serial_jtag_vfs.h"
 #include "linenoise/linenoise.h"
 #include "argtable3/argtable3.h"
 #include "esp_vfs_fat.h"
@@ -188,9 +187,9 @@ static void initialize_console(void)
     fsync(fileno(stdout));
 
     /* Minicom, screen, idf_monitor send CR when ENTER key is pressed */
-    uart_vfs_dev_port_set_rx_line_endings(0, ESP_LINE_ENDINGS_CR);
+    ESP_ERROR_CHECK( esp_vfs_dev_uart_port_set_rx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM, ESP_LINE_ENDINGS_CR) );
     /* Move the caret to the beginning of the next line on '\n' */
-    uart_vfs_dev_port_set_tx_line_endings(0, ESP_LINE_ENDINGS_CRLF);
+    ESP_ERROR_CHECK( esp_vfs_dev_uart_port_set_tx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM, ESP_LINE_ENDINGS_CRLF) );
 
     /* Configure UART. Note that REF_TICK is used so that the baud rate remains
      * correct while APB frequency is changing in light sleep mode.
@@ -208,7 +207,7 @@ static void initialize_console(void)
     ESP_ERROR_CHECK( uart_param_config(CONFIG_ESP_CONSOLE_UART_NUM, &uart_config) );
 
     /* Tell VFS to use UART driver */
-    uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+    esp_vfs_dev_uart_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
 #endif
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
@@ -217,10 +216,10 @@ static void initialize_console(void)
     fcntl(fileno(stdin), F_SETFL, O_NONBLOCK);
 
     /* Minicom, screen, idf_monitor send CR when ENTER key is pressed */
-    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_CR);
+    esp_vfs_dev_usb_serial_jtag_set_rx_line_endings(ESP_LINE_ENDINGS_CR);
 
     /* Move the caret to the beginning of the next line on '\n' */
-    usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_CRLF);
+    esp_vfs_dev_usb_serial_jtag_set_tx_line_endings(ESP_LINE_ENDINGS_CRLF);
     usb_serial_jtag_driver_config_t usb_serial_jtag_config = {
         .tx_buffer_size = 256,
         .rx_buffer_size = 256,
@@ -230,7 +229,7 @@ static void initialize_console(void)
     usb_serial_jtag_driver_install(&usb_serial_jtag_config);
 
     /* Tell vfs to use usb-serial-jtag driver */
-    usb_serial_jtag_vfs_use_driver();
+    esp_vfs_usb_serial_jtag_use_driver();
 #endif
 
     /* Initialize the console */
@@ -537,8 +536,8 @@ void eth_init(const char* static_ip, const char* subnet_mask, const char* gatewa
 
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
     eth_esp32_emac_config_t emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
-    emac_config.smi_gpio.mdc_num = CONFIG_ETH_MDC_GPIO;
-    emac_config.smi_gpio.mdio_num = CONFIG_ETH_MDIO_GPIO;
+    emac_config.smi_mdc_gpio_num = CONFIG_ETH_MDC_GPIO;
+    emac_config.smi_mdio_gpio_num = CONFIG_ETH_MDIO_GPIO;
     esp_eth_mac_t *mac = esp_eth_mac_new_esp32(&emac_config, &mac_config);
 
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
